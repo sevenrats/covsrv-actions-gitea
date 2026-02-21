@@ -1,0 +1,118 @@
+name: "Coverage Report & Upload to covsrv"
+description: >
+  Generates coverage reports (HTML, XML, JSON, LCOV) from a .coverage file
+  and uploads them as a tarball to covsrv.
+author: "covsrv"
+
+inputs:
+  coverage-file:
+    description: "Path to the .coverage file produced by a previous step"
+    required: false
+    default: "./.coverage"
+  reports-endpoint-url:
+    description: "covsrv reports endpoint URL"
+    required: false
+    default: "https://coverage.crandall.codes/reports"
+  coverage-token:
+    description: "Bearer token for covsrv authentication"
+    required: true
+  artifact-dir:
+    description: "Directory where generated report artifacts are written"
+    required: false
+    default: "coverage_html"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Generate coverage reports
+      shell: bash
+      env:
+        COVERAGE_FILE: ${{ inputs.coverage-file }}
+        COV_HTML_DIR: ${{ inputs.artifact-dir }}
+      run: |
+        set -eu
+
+        if [ ! -f "$COVERAGE_FILE" ]; then
+          echo "ERROR: coverage file not found: $COVERAGE_FILE" >&2
+          exit 1
+        fi
+
+        echo "== Generate coverage reports =="
+        echo "COVERAGE_FILE=$COVERAGE_FILE"
+        echo "COV_HTML_DIR=$COV_HTML_DIR"
+
+        rm -rf "$COV_HTML_DIR"
+        mkdir -p "$COV_HTML_DIR"
+
+        echo "Generating HTML report..."
+        coverage html --data-file="$COVERAGE_FILE" -d "$COV_HTML_DIR"
+
+        echo "Generating Cobertura XML..."
+        coverage xml  --data-file="$COVERAGE_FILE" -o "$COV_HTML_DIR/coverage.xml"
+
+        echo "Generating JSON report..."
+        coverage json --data-file="$COVERAGE_FILE" -o "$COV_HTML_DIR/coverage.json"
+
+        echo "Generating LCOV report..."
+        coverage lcov --data-file="$COVERAGE_FILE" -o "$COV_HTML_DIR/coverage.lcov"
+
+        # Sanity checks
+        [ -f "$COV_HTML_DIR/index.html" ]   || { echo "ERROR: HTML index.html was not generated." >&2; exit 1; }
+        [ -f "$COV_HTML_DIR/coverage.xml" ] || { echo "ERROR: coverage.xml was not generated." >&2; exit 1; }
+
+        echo "Creating tarball: coverage_html.tar.gz"
+        tar -C "$COV_HTML_DIR" -czf coverage_html.tar.gz .
+
+        echo "Coverage reports generated successfully."
+
+    - name: Upload coverage to covsrv
+      shell: bash
+      env:
+        REPORTS_ENDPOINT_URL: ${{ inputs.reports-endpoint-url }}
+        COV_TOKEN: ${{ inputs.coverage-token }}
+        GITEA_REPOSITORY: ${{ gitea.repository }}
+        GITEA_SERVER_URL: ${{ gitea.server_url }}
+        GITEA_SHA: ${{ gitea.sha }}
+        BRANCH: ${{ gitea.ref_name }}
+      run: |
+        set -eu
+
+        SHA="$GITEA_SHA"
+        OWNER="${GITEA_REPOSITORY%%/*}"
+        REPO="${GITEA_REPOSITORY#*/}"
+
+        echo "== covsrv publish =="
+        echo "REPORTS_ENDPOINT_URL=$REPORTS_ENDPOINT_URL"
+        echo "OWNER=$OWNER"
+        echo "REPO=$REPO"
+        echo "BRANCH=$BRANCH"
+        echo "SHA=$SHA"
+        echo "GITEA_SERVER_URL=$GITEA_SERVER_URL"
+
+        # Validate inputs
+        [ -n "$OWNER" ]    || { echo "ERROR: owner missing (from gitea.repository)";  exit 1; }
+        [ -n "$REPO" ]     || { echo "ERROR: repo missing (from gitea.repository)";   exit 1; }
+        [ -n "$SHA" ]      || { echo "ERROR: sha missing (from gitea.sha)";           exit 1; }
+        [ -n "$BRANCH" ]   || { echo "ERROR: branch missing (from gitea.ref_name)";   exit 1; }
+        [ -n "$COV_TOKEN" ] || { echo "ERROR: coverage-token input is required";       exit 1; }
+
+        TARBALL="coverage_html.tar.gz"
+        [ -f "$TARBALL" ] || { echo "ERROR: tarball not found: $TARBALL" >&2; exit 1; }
+
+        echo "POSTing tarball to $REPORTS_ENDPOINT_URL ..."
+        curl -fsS --connect-timeout 10 --max-time 120 \
+          -H "Authorization: Bearer $COV_TOKEN" \
+          -F "provider=gitea" \
+          -F "owner=$OWNER" \
+          -F "repo=$REPO" \
+          -F "branch=$BRANCH" \
+          -F "sha=$SHA" \
+          -F "tarball=@$TARBALL;type=application/gzip" \
+          "$REPORTS_ENDPOINT_URL"
+
+        echo
+        echo "Uploaded coverage artifact:"
+        echo "  repo:   $OWNER/$REPO"
+        echo "  branch: $BRANCH"
+        echo "  sha:    $SHA"
+        echo "  to:     $REPORTS_ENDPOINT_URL"
